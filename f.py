@@ -7,7 +7,13 @@ import logging
 from aiohttp import web
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError, ChatForwardsRestrictedError
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+)
 from telegram.error import RetryAfter, BadRequest
 from telegram.ext import (
     ApplicationBuilder,
@@ -31,8 +37,10 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 # ================= CONFIGURATION =================
 
 API_ID = 25399723
+
 API_HASH = "49bf6c6103c8eb427911362c6d5d5bf3"
-BOT_TOKEN = "8144313852:AAEKwlZqY_OV7lvIGMR_iZUPS44GxGrKvh8"
+
+BOT_TOKEN = "8144313852:AAEKwlZqY_OV7lvIGMR_iZUPS44GxGrKvh8""
 
 TARGET_CHANNELS = [
     "@twitterpanu1",
@@ -50,12 +58,26 @@ SAVED_MSG_SYNC_INTERVAL = 10
 # =================================================
 
 WORK_DIR = os.path.dirname(os.path.abspath(__file__))
-# Store session inside project directory on Linux/Render so a pre-authorized .session file in your repo is found
 SESSION_DIR = os.path.join(WORK_DIR, "TelegramBotSession")
 os.makedirs(SESSION_DIR, exist_ok=True)
 
 USER_SESSION_PATH = os.path.join(SESSION_DIR, "oumeics_user_forwarder")
 DB_HEADER = "#FORWARDER_DB"
+
+# Bottom Persistent Keyboard Buttons
+BTN_START_ALL = "▶️ Start All (1-by-1)"
+BTN_STOP = "🛑 Stop Task"
+BTN_CHECK_ALL = "🔍 Check All"
+BTN_REFRESH = "🔄 Refresh Menu"
+
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton(BTN_START_ALL), KeyboardButton(BTN_STOP)],
+        [KeyboardButton(BTN_CHECK_ALL), KeyboardButton(BTN_REFRESH)],
+    ],
+    resize_keyboard=True,
+    is_persistent=True
+)
 
 user_client = TelegramClient(
     USER_SESSION_PATH,
@@ -181,7 +203,11 @@ async def sync_db_to_saved_messages():
             pass
 
 
-def build_main_inline_keyboard() -> InlineKeyboardMarkup:
+def build_channel_inline_keyboard() -> InlineKeyboardMarkup | None:
+    """Only individual channel buttons remain inline; batch controls are in MAIN_KEYBOARD."""
+    if not channels_db:
+        return None
+
     rows = []
     row = []
     for key, info in channels_db.items():
@@ -193,17 +219,6 @@ def build_main_inline_keyboard() -> InlineKeyboardMarkup:
             row = []
     if row:
         rows.append(row)
-
-    if channels_db:
-        rows.append([
-            InlineKeyboardButton("🔍 Check All", callback_data="check_all"),
-            InlineKeyboardButton("▶️ Start All (1-by-1)", callback_data="start_all"),
-        ])
-
-    control_row = [InlineKeyboardButton("🔄 Refresh Menu", callback_data="refresh")]
-    if is_running:
-        control_row.append(InlineKeyboardButton("🛑 Stop Task", callback_data="stop"))
-    rows.append(control_row)
 
     return InlineKeyboardMarkup(rows)
 
@@ -360,7 +375,8 @@ async def process_single_channel(chat_id: int, bot, key: str, status_msg) -> boo
             await bot.send_message(
                 chat_id=chat_id,
                 text=f"✅ `{ref}` is already up to date (`0` new posts, `0.0%`). Last Post ID: `{last_id}`.",
-                parse_mode="Markdown"
+                parse_mode="Markdown",
+                reply_markup=MAIN_KEYBOARD
             )
             return True
 
@@ -372,7 +388,8 @@ async def process_single_channel(chat_id: int, bot, key: str, status_msg) -> boo
                 f"• **Starting From Post ID:** `{last_id}`\n"
                 f"▶️ Started copying them now..."
             ),
-            parse_mode="Markdown"
+            parse_mode="Markdown",
+            reply_markup=MAIN_KEYBOARD
         )
 
         processed = 0
@@ -404,7 +421,8 @@ async def process_single_channel(chat_id: int, bot, key: str, status_msg) -> boo
                     await bot.send_message(
                         chat_id=chat_id,
                         text=f"❌ **Aborted `{ref}`:** 'Restrict Saving Content' is enabled on this channel.",
-                        parse_mode="Markdown"
+                        parse_mode="Markdown",
+                        reply_markup=MAIN_KEYBOARD
                     )
                     return False
 
@@ -439,7 +457,8 @@ async def process_single_channel(chat_id: int, bot, key: str, status_msg) -> boo
                 f"• **Copied:** `{processed} / {new_videos}` videos\n"
                 f"• **Updated Saved Messages Record:** Last Post ID `{final_id}`"
             ),
-            parse_mode="Markdown"
+            parse_mode="Markdown",
+            reply_markup=MAIN_KEYBOARD
         )
         return True
 
@@ -449,7 +468,8 @@ async def process_single_channel(chat_id: int, bot, key: str, status_msg) -> boo
         await bot.send_message(
             chat_id=chat_id,
             text=f"❌ **Error on `{ref}`:** `{err}`",
-            parse_mode="Markdown"
+            parse_mode="Markdown",
+            reply_markup=MAIN_KEYBOARD
         )
         return False
     finally:
@@ -486,15 +506,15 @@ async def run_channels_queue(chat_id: int, bot, keys_to_run: list[str]):
                 chat_id=chat_id,
                 text="🛑 **Task stopped.** Saved Messages record has been updated.",
                 parse_mode="Markdown",
-                reply_markup=build_main_inline_keyboard()
+                reply_markup=MAIN_KEYBOARD
             )
-        else:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=render_dashboard_text(),
-                parse_mode="Markdown",
-                reply_markup=build_main_inline_keyboard()
-            )
+
+        await bot.send_message(
+            chat_id=chat_id,
+            text=render_dashboard_text(),
+            parse_mode="Markdown",
+            reply_markup=build_channel_inline_keyboard()
+        )
     finally:
         is_running = False
         stop_requested = False
@@ -525,7 +545,21 @@ async def run_check_all_task(chat_id: int, bot):
     await safe_edit(
         status_msg,
         "\n".join(report_lines),
-        reply_markup=build_main_inline_keyboard()
+        reply_markup=build_channel_inline_keyboard()
+    )
+
+
+async def send_dashboard_with_keyboard(update: Update, intro_text: str | None = None):
+    """Ensures the bottom reply keyboard is attached and sends the inline channel dashboard."""
+    if intro_text:
+        await safe_reply(update, intro_text, reply_markup=MAIN_KEYBOARD)
+    else:
+        await safe_reply(update, "⌨️ Controls ready.", reply_markup=MAIN_KEYBOARD)
+
+    await safe_reply(
+        update,
+        render_dashboard_text(),
+        reply_markup=build_channel_inline_keyboard()
     )
 
 
@@ -536,11 +570,60 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await load_db_from_saved_messages()
-    await safe_reply(
-        update,
-        render_dashboard_text(),
-        reply_markup=build_main_inline_keyboard()
-    )
+    await send_dashboard_with_keyboard(update)
+
+
+async def handle_start_all_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global is_running, stop_requested
+    if update.effective_user.id not in ALLOWED_USER_IDS:
+        return
+
+    await safe_delete(update.message)
+    if is_running:
+        await safe_reply(update, "⏳ A forwarding task is already running! Tap **🛑 Stop Task** first.", reply_markup=MAIN_KEYBOARD)
+        return
+    if not channels_db:
+        await safe_reply(update, "📭 No channels added yet. Send a channel link first.", reply_markup=MAIN_KEYBOARD)
+        return
+
+    is_running = True
+    stop_requested = False
+    keys = list(channels_db.keys())
+    asyncio.create_task(run_channels_queue(update.effective_chat.id, context.bot, keys))
+
+
+async def handle_stop_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global stop_requested
+    if update.effective_user.id not in ALLOWED_USER_IDS:
+        return
+
+    await safe_delete(update.message)
+    if is_running:
+        stop_requested = True
+        await safe_reply(update, "🛑 Stopping safely after the current video finishes...", reply_markup=MAIN_KEYBOARD)
+    else:
+        await safe_reply(update, "Idle — no active forwarding task.", reply_markup=MAIN_KEYBOARD)
+
+
+async def handle_check_all_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ALLOWED_USER_IDS:
+        return
+
+    await safe_delete(update.message)
+    if not channels_db:
+        await safe_reply(update, "📭 No channels added yet. Send a channel link first.", reply_markup=MAIN_KEYBOARD)
+        return
+
+    asyncio.create_task(run_check_all_task(update.effective_chat.id, context.bot))
+
+
+async def handle_refresh_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ALLOWED_USER_IDS:
+        return
+
+    await safe_delete(update.message)
+    await load_db_from_saved_messages()
+    await send_dashboard_with_keyboard(update, "🔄 Menu refreshed from Saved Messages.")
 
 
 async def handle_channel_link_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -553,7 +636,7 @@ async def handle_channel_link_input(update: Update, context: ContextTypes.DEFAUL
         await safe_reply(
             update,
             "⚠️ Please send a valid channel link (e.g., `https://t.me/channelname`) or `@username`.",
-            reply_markup=build_main_inline_keyboard()
+            reply_markup=MAIN_KEYBOARD
         )
         return
 
@@ -563,7 +646,7 @@ async def handle_channel_link_input(update: Update, context: ContextTypes.DEFAUL
         await safe_reply(
             update,
             f"ℹ️ `{clean_ref}` is already in your list (Last Post ID: `{channels_db[key]['last_id']}`).",
-            reply_markup=build_main_inline_keyboard()
+            reply_markup=MAIN_KEYBOARD
         )
         return
 
@@ -582,16 +665,19 @@ async def handle_channel_link_input(update: Update, context: ContextTypes.DEFAUL
 
         await safe_reply(
             update,
-            f"✅ **Added `{display_ref}` ({title})**\n"
-            f"• Added to your inline buttons & Saved Messages record.\n"
-            f"• Click its button below to start copying from the beginning.",
-            reply_markup=build_main_inline_keyboard()
+            f"✅ **Added `{display_ref}` ({title})** to Saved Messages.",
+            reply_markup=MAIN_KEYBOARD
+        )
+        await safe_reply(
+            update,
+            render_dashboard_text(),
+            reply_markup=build_channel_inline_keyboard()
         )
     except Exception as e:
         await safe_reply(
             update,
             f"❌ Could not access `{clean_ref}`. Make sure your user account has joined this channel.\n`{e}`",
-            reply_markup=build_main_inline_keyboard()
+            reply_markup=MAIN_KEYBOARD
         )
 
 
@@ -607,61 +693,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     chat_id = query.message.chat_id
 
-    if data == "refresh":
-        await load_db_from_saved_messages()
-        await query.answer("Menu refreshed from Saved Messages")
-        await safe_edit(
-            query.message,
-            render_dashboard_text(),
-            reply_markup=build_main_inline_keyboard()
-        )
-        return
-
-    if data == "stop":
-        if is_running:
-            stop_requested = True
-            await query.answer("Stopping safely after current video...")
-        else:
-            await query.answer("No task is currently running.")
-        return
-
-    if data == "check_all":
-        if not channels_db:
-            await query.answer("No channels added yet.", show_alert=True)
-            return
-        await query.answer("Scanning all channels...")
-        asyncio.create_task(run_check_all_task(chat_id, context.bot))
-        return
-
-    if data == "start_all":
-        if is_running:
-            await query.answer("A forwarding task is already running!", show_alert=True)
-            return
-        if not channels_db:
-            await query.answer("No channels added yet.", show_alert=True)
-            return
-
-        is_running = True
-        stop_requested = False
-        await query.answer("Starting all channels 1-by-1...")
-        await safe_edit(
-            query.message,
-            render_dashboard_text(),
-            reply_markup=build_main_inline_keyboard()
-        )
-        keys = list(channels_db.keys())
-        asyncio.create_task(run_channels_queue(chat_id, context.bot, keys))
-        return
-
     if data.startswith("run:"):
         key = data.split(":", 1)[1]
         if key not in channels_db:
-            await query.answer("Channel not found. Refreshing...", show_alert=True)
-            await safe_edit(
-                query.message,
-                render_dashboard_text(),
-                reply_markup=build_main_inline_keyboard()
-            )
+            await query.answer("Channel not found. Send Refresh Menu.", show_alert=True)
             return
 
         if is_running:
@@ -674,22 +709,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_edit(
             query.message,
             render_dashboard_text(),
-            reply_markup=build_main_inline_keyboard()
+            reply_markup=build_channel_inline_keyboard()
         )
         asyncio.create_task(run_channels_queue(chat_id, context.bot, [key]))
-        return
 
 
 async def post_init(application):
-    # 1. Bind Render's HTTP port immediately so the deploy never times out
     await start_health_server()
-
-    # 2. Connect Telethon non-interactively (never blocks on stdin input())
     await user_client.connect()
     if not await user_client.is_user_authorized():
         raise RuntimeError(
             "Telethon session is not authorized! Upload your pre-logged-in "
-            "'TelegramBotSession/oumeics_user_forwarder.session' file to the repo or use StringSession."
+            "'TelegramBotSession/oumeics_user_forwarder.session' file to the repo."
         )
 
     await resolve_target_entities()
@@ -718,6 +749,10 @@ def main():
         .build()
     )
     app.add_handler(CommandHandler("start", handle_start))
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{re.escape(BTN_START_ALL)}$"), handle_start_all_btn))
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{re.escape(BTN_STOP)}$"), handle_stop_btn))
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{re.escape(BTN_CHECK_ALL)}$"), handle_check_all_btn))
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{re.escape(BTN_REFRESH)}$"), handle_refresh_btn))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_channel_link_input))
     app.run_polling()
