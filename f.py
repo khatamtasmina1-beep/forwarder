@@ -1,15 +1,19 @@
 import os
+import re
+import json
 import time
 import asyncio
 import logging
+from aiohttp import web
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError, ChatForwardsRestrictedError
-from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import RetryAfter, BadRequest
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
     MessageHandler,
+    CallbackQueryHandler,
     filters,
     ContextTypes,
 )
@@ -25,10 +29,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # ================= CONFIGURATION =================
 API_ID = 25399723
-API_HASH = "49bf6c6103c8eb427911362c6d5d5bf3"
-BOT_TOKEN = "8144313852:AAEKwlZqY_OV7lvIGMR_iZUPS44GxGrKvh8"
+API_HASH = "YOUR_NEW_API_HASH"
+BOT_TOKEN = "YOUR_NEW_BOT_TOKEN"
 
-SOURCE_CHANNEL = "https://t.me/oumeics"
 TARGET_CHANNELS = [
     "@twitterpanu1",
     "@twitterpanu2",
@@ -38,31 +41,19 @@ TARGET_CHANNELS = [
 
 ALLOWED_USER_IDS = {2007860433}
 
-# Delay settings to minimize FloodWait on your user account
-DELAY_BETWEEN_CHANNELS = 1.0     # Seconds between posting to each of the 4 channels
-DELAY_BETWEEN_VIDEOS = 3.0       # Seconds after finishing all 4 channels for one video
-TELEGRAM_UPDATE_INTERVAL = 5.0   # Live progress card edit interval in seconds
+DELAY_BETWEEN_CHANNELS = 1.0
+DELAY_BETWEEN_VIDEOS = 3.0
+TELEGRAM_UPDATE_INTERVAL = 5.0
+SAVED_MSG_SYNC_INTERVAL = 10
 # =================================================
 
 WORK_DIR = os.path.dirname(os.path.abspath(__file__))
-SESSION_DIR = os.path.join(os.environ.get("LOCALAPPDATA", WORK_DIR), "TelegramBotSession")
+# Store session inside project directory on Linux/Render so a pre-authorized .session file in your repo is found
+SESSION_DIR = os.path.join(WORK_DIR, "TelegramBotSession")
 os.makedirs(SESSION_DIR, exist_ok=True)
 
 USER_SESSION_PATH = os.path.join(SESSION_DIR, "oumeics_user_forwarder")
-CHECKPOINT_FILE = os.path.join(WORK_DIR, "last_forwarded_id.txt")
-
-START_BTN_TEXT = "🚀 Start / Resume"
-STOP_BTN_TEXT = "🛑 Stop"
-RESET_BTN_TEXT = "🔄 Reset Progress"
-
-MAIN_KEYBOARD = ReplyKeyboardMarkup(
-    [
-        [KeyboardButton(START_BTN_TEXT), KeyboardButton(STOP_BTN_TEXT)],
-        [KeyboardButton(RESET_BTN_TEXT)]
-    ],
-    resize_keyboard=True,
-    is_persistent=True
-)
+DB_HEADER = "#FORWARDER_DB"
 
 user_client = TelegramClient(
     USER_SESSION_PATH,
@@ -75,41 +66,173 @@ user_client = TelegramClient(
     flood_sleep_threshold=5
 )
 
-source_entity = None
 target_entities = {}
+source_entity_cache = {}
+channels_db: dict[str, dict] = {}
+saved_record_msg_id: int | None = None
 
 is_running = False
 stop_requested = False
+active_channel_key: str | None = None
 tg_flood_until = 0.0
+db_lock = asyncio.Lock()
+web_runner = None
 
 
-def load_last_id() -> int:
-    if os.path.exists(CHECKPOINT_FILE):
+# ================= RENDER HEALTH-CHECK SERVER =================
+async def health_check(request):
+    return web.Response(text="OK - Forwarder Bot Running")
+
+
+async def start_health_server():
+    global web_runner
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    app.router.add_get("/health", health_check)
+    web_runner = web.AppRunner(app)
+    await web_runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    site = web.TCPSite(web_runner, "0.0.0.0", port)
+    await site.start()
+    logger.info(f"Health-check web server bound to 0.0.0.0:{port}")
+# ==============================================================
+
+
+def normalize_channel_ref(raw: str) -> tuple[str, str] | None:
+    text = raw.strip()
+    m = re.search(
+        r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/(\+[A-Za-z0-9_-]+|joinchat/[A-Za-z0-9_-]+|[A-Za-z0-9_]{4,})(?:/\d+)?",
+        text
+    )
+    if m:
+        slug = m.group(1)
+        if slug.startswith("+") or slug.startswith("joinchat/"):
+            ref = f"https://t.me/{slug}"
+            key = slug.replace("joinchat/", "+")
+            return key.lower(), ref
+        ref = f"@{slug}"
+        return slug.lower(), ref
+
+    if text.startswith("@") and re.fullmatch(r"@[A-Za-z0-9_]{4,}", text):
+        return text[1:].lower(), text
+
+    return None
+
+
+def format_saved_record() -> str:
+    lines = [
+        f"{DB_HEADER} (Do not delete — auto-updated by Forwarder Bot)",
+        "📊 Channel Forwarding Checkpoints:"
+    ]
+    if not channels_db:
+        lines.append("• No channels added yet.")
+    else:
+        for idx, (_, info) in enumerate(channels_db.items(), start=1):
+            lines.append(f"{idx}. {info['ref']} ({info['title']}) → Last Post ID: {info['last_id']}")
+
+    payload = json.dumps(channels_db, ensure_ascii=False, indent=2)
+    lines.append(f"\n```json\n{payload}\n```")
+    return "\n".join(lines)
+
+
+async def load_db_from_saved_messages():
+    global channels_db, saved_record_msg_id
+    async with db_lock:
+        async for msg in user_client.iter_messages("me", search=DB_HEADER, limit=10):
+            if msg and msg.text and DB_HEADER in msg.text:
+                saved_record_msg_id = msg.id
+                m = re.search(r"```json\s*(\{.*?\})\s*```", msg.text, re.DOTALL)
+                if m:
+                    try:
+                        channels_db = json.loads(m.group(1))
+                        logger.info(f"Loaded {len(channels_db)} channels from Saved Messages (Msg ID {msg.id}).")
+                        return
+                    except json.JSONDecodeError as e:
+                        logger.warning(f"Corrupted JSON in Saved Messages record: {e}")
+                break
+
+        sent = await user_client.send_message("me", format_saved_record())
+        saved_record_msg_id = sent.id
         try:
-            with open(CHECKPOINT_FILE, "r", encoding="utf-8") as f:
-                val = f.read().strip()
-                if val.isdigit():
-                    return int(val)
+            await user_client.pin_message("me", sent.id, notify=False)
+        except Exception:
+            pass
+        logger.info(f"Created new Saved Messages record (Msg ID {sent.id}).")
+
+
+async def sync_db_to_saved_messages():
+    global saved_record_msg_id
+    async with db_lock:
+        text = format_saved_record()
+        try:
+            if saved_record_msg_id:
+                await user_client.edit_message("me", saved_record_msg_id, text)
+                return
         except Exception as e:
-            logger.warning(f"Could not read checkpoint file: {e}")
-    return 0
+            logger.warning(f"Could not edit existing Saved Messages record, creating new: {e}")
+
+        sent = await user_client.send_message("me", text)
+        saved_record_msg_id = sent.id
+        try:
+            await user_client.pin_message("me", sent.id, notify=False)
+        except Exception:
+            pass
 
 
-def save_last_id(msg_id: int):
-    try:
-        with open(CHECKPOINT_FILE, "w", encoding="utf-8") as f:
-            f.write(str(msg_id))
-    except Exception as e:
-        logger.warning(f"Could not write checkpoint file: {e}")
+def build_main_inline_keyboard() -> InlineKeyboardMarkup:
+    rows = []
+    row = []
+    for key, info in channels_db.items():
+        status_icon = "⏳" if (is_running and active_channel_key == key) else "📺"
+        btn_label = f"{status_icon} {info['ref']} [ID:{info['last_id']}]"
+        row.append(InlineKeyboardButton(btn_label, callback_data=f"run:{key}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+
+    if channels_db:
+        rows.append([
+            InlineKeyboardButton("🔍 Check All", callback_data="check_all"),
+            InlineKeyboardButton("▶️ Start All (1-by-1)", callback_data="start_all"),
+        ])
+
+    control_row = [InlineKeyboardButton("🔄 Refresh Menu", callback_data="refresh")]
+    if is_running:
+        control_row.append(InlineKeyboardButton("🛑 Stop Task", callback_data="stop"))
+    rows.append(control_row)
+
+    return InlineKeyboardMarkup(rows)
 
 
-async def safe_reply(update: Update, text: str):
+def render_dashboard_text() -> str:
+    if not channels_db:
+        return (
+            "📭 **No source channels added yet.**\n\n"
+            "Send any public or private Telegram channel link (e.g., `https://t.me/channelname` or `@channelname`) "
+            "and I will add it as an inline button and track its progress in your **Saved Messages**."
+        )
+
+    lines = [
+        "🎛 **Channel Video Forwarder**",
+        "Send a new channel link anytime to add it to the list.\n",
+        "**Saved Checkpoints:**"
+    ]
+    for key, info in channels_db.items():
+        running_tag = " *(Running...)*" if (is_running and active_channel_key == key) else ""
+        lines.append(f"• `{info['ref']}` — Last Post ID: `{info['last_id']}`{running_tag}")
+
+    return "\n".join(lines)
+
+
+async def safe_reply(update: Update, text: str, reply_markup=None):
     for attempt in range(3):
         try:
-            return await update.message.reply_text(
+            return await update.effective_message.reply_text(
                 text,
                 parse_mode="Markdown",
-                reply_markup=MAIN_KEYBOARD,
+                reply_markup=reply_markup,
                 read_timeout=25,
                 write_timeout=25,
                 connect_timeout=25
@@ -122,7 +245,7 @@ async def safe_reply(update: Update, text: str):
     return None
 
 
-async def safe_edit(status_msg, text: str):
+async def safe_edit(status_msg, text: str, reply_markup=None):
     global tg_flood_until
     if status_msg is None or time.time() < tg_flood_until:
         return
@@ -130,6 +253,7 @@ async def safe_edit(status_msg, text: str):
         await status_msg.edit_text(
             text,
             parse_mode="Markdown",
+            reply_markup=reply_markup,
             read_timeout=15,
             write_timeout=15,
             connect_timeout=15
@@ -149,23 +273,41 @@ async def safe_delete(msg):
         pass
 
 
-async def resolve_all_entities():
-    global source_entity, target_entities
+async def resolve_target_entities():
     if not user_client.is_connected():
-        await user_client.start()
-
-    if source_entity is None:
-        source_entity = await user_client.get_entity(SOURCE_CHANNEL)
-        logger.info(f"Resolved source channel: {SOURCE_CHANNEL}")
-
+        await user_client.connect()
     for ch in TARGET_CHANNELS:
         if ch not in target_entities:
             target_entities[ch] = await user_client.get_entity(ch)
             logger.info(f"Resolved target channel: {ch}")
 
 
+async def get_source_entity(key: str, ref: str):
+    if key in source_entity_cache:
+        return source_entity_cache[key]
+    ent = await user_client.get_entity(ref)
+    source_entity_cache[key] = ent
+    return ent
+
+
+async def scan_channel_new_posts(key: str) -> tuple[int, int, float]:
+    info = channels_db[key]
+    ent = await get_source_entity(key, info["ref"])
+    last_id = int(info.get("last_id", 0))
+
+    total_videos = 0
+    new_videos = 0
+    async for msg in user_client.iter_messages(ent):
+        if msg and msg.video:
+            total_videos += 1
+            if msg.id > last_id:
+                new_videos += 1
+
+    pct = (new_videos / total_videos * 100.0) if total_videos > 0 else 0.0
+    return new_videos, total_videos, pct
+
+
 async def send_video_without_tag(target_entity, channel_name: str, msg) -> bool:
-    """Sends a server-side copy of the video without the 'Forwarded from' header or caption."""
     for attempt in range(3):
         try:
             await asyncio.wait_for(
@@ -184,7 +326,6 @@ async def send_video_without_tag(target_entity, channel_name: str, msg) -> bool:
         except FloodWaitError as fw:
             wait_time = fw.seconds + 5
             logger.warning(f"[FloodWait on {channel_name}] Sleeping {wait_time}s...")
-            print(f"  [FloodWait on {channel_name}] Sleeping {wait_time}s...")
             await asyncio.sleep(wait_time)
         except (asyncio.TimeoutError, TimeoutError, ConnectionError) as net_err:
             logger.warning(f"[Retry {attempt + 1}/3 for {channel_name}] {net_err}")
@@ -195,169 +336,374 @@ async def send_video_without_tag(target_entity, channel_name: str, msg) -> bool:
     return False
 
 
-async def forward_videos_task(update: Update):
-    global is_running, stop_requested
-    status_msg = None
-    last_ui_update = 0.0
-    processed_videos = 0
-    failed_sends = 0
+async def process_single_channel(chat_id: int, bot, key: str, status_msg) -> bool:
+    global active_channel_key
+    active_channel_key = key
+    info = channels_db[key]
+    ref = info["ref"]
+    last_id = int(info.get("last_id", 0))
 
     try:
-        await resolve_all_entities()
-        last_id = load_last_id()
+        await resolve_target_entities()
+        src_ent = await get_source_entity(key, ref)
 
-        resume_note = f" after Msg ID `{last_id}`" if last_id > 0 else " from the beginning"
-        status_msg = await safe_reply(
-            update,
-            f"🔍 **Scanning** `{SOURCE_CHANNEL}` for videos{resume_note}..."
+        await safe_edit(
+            status_msg,
+            f"🔍 **Scanning** `{ref}` for new video posts after Post ID `{last_id}`..."
         )
 
-        # Count remaining videos from checkpoint onward
-        total_videos = 0
-        async for msg in user_client.iter_messages(source_entity, min_id=last_id):
-            if msg and msg.video:
-                total_videos += 1
+        new_videos, total_videos, new_pct = await scan_channel_new_posts(key)
 
-        if total_videos == 0:
-            await safe_edit(
-                status_msg,
-                f"✅ **Up to date!** No new videos found in `{SOURCE_CHANNEL}` after Msg ID `{last_id}`."
+        if new_videos == 0:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=f"✅ `{ref}` is already up to date (`0` new posts, `0.0%`). Last Post ID: `{last_id}`.",
+                parse_mode="Markdown"
             )
-            return
+            return True
 
-        print(f"\nFound {total_videos} videos to process (min_id={last_id}). Starting tag-free & caption-free copy...")
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"📢 **New Posts Found in `{ref}`!**\n"
+                f"• **New Video Posts:** `{new_videos}` / `{total_videos}` (**{new_pct:.1f}%** new)\n"
+                f"• **Starting From Post ID:** `{last_id}`\n"
+                f"▶️ Started copying them now..."
+            ),
+            parse_mode="Markdown"
+        )
 
-        # Iterate oldest-to-newest starting after last_id
-        async for msg in user_client.iter_messages(source_entity, min_id=last_id, reverse=True):
+        processed = 0
+        failed_sends = 0
+        last_ui_update = 0.0
+
+        async for msg in user_client.iter_messages(src_ent, min_id=last_id, reverse=True):
             if stop_requested:
-                print("\n[Stopped by user]")
-                break
+                await sync_db_to_saved_messages()
+                return False
 
             if not msg or not msg.video:
                 continue
 
-            processed_videos += 1
-            print(f"[{processed_videos}/{total_videos}] Copying Video Msg ID: {msg.id}")
-
+            processed += 1
             all_ok = True
+
             for ch_name in TARGET_CHANNELS:
                 if stop_requested:
                     all_ok = False
                     break
 
-                target_ent = target_entities[ch_name]
                 try:
-                    ok = await send_video_without_tag(target_ent, ch_name, msg)
-                    if ok:
-                        print(f"  -> Sent cleanly to {ch_name}")
-                    else:
+                    ok = await send_video_without_tag(target_entities[ch_name], ch_name, msg)
+                    if not ok:
                         failed_sends += 1
                         all_ok = False
                 except ChatForwardsRestrictedError:
-                    await safe_edit(
-                        status_msg,
-                        f"❌ **Aborted:** `{SOURCE_CHANNEL}` has 'Restrict Saving Content' enabled. Telegram blocks copying media from this channel."
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=f"❌ **Aborted `{ref}`:** 'Restrict Saving Content' is enabled on this channel.",
+                        parse_mode="Markdown"
                     )
-                    return
+                    return False
 
                 await asyncio.sleep(DELAY_BETWEEN_CHANNELS)
 
-            # Save checkpoint once all 4 channels receive the video
             if all_ok and not stop_requested:
-                save_last_id(msg.id)
+                channels_db[key]["last_id"] = msg.id
+                if processed % SAVED_MSG_SYNC_INTERVAL == 0:
+                    await sync_db_to_saved_messages()
 
             now = time.time()
             if now - last_ui_update >= TELEGRAM_UPDATE_INTERVAL:
                 last_ui_update = now
-                pct = (processed_videos / total_videos) * 100
+                pct_done = (processed / new_videos) * 100.0
                 await safe_edit(
                     status_msg,
-                    f"📤 **Copying Videos (No Tag / No Caption)**\n\n"
-                    f"• **Source:** `{SOURCE_CHANNEL}`\n"
-                    f"• **Progress:** `{processed_videos} / {total_videos}` ({pct:.1f}%)\n"
-                    f"• **Saved Checkpoint ID:** `{msg.id}`\n"
+                    f"📤 **Copying from `{ref}`**\n\n"
+                    f"• **Progress:** `{processed} / {new_videos}` ({pct_done:.1f}%)\n"
+                    f"• **Current Post ID:** `{msg.id}`\n"
                     f"• **Failed Posts:** `{failed_sends}`"
                 )
 
             await asyncio.sleep(DELAY_BETWEEN_VIDEOS)
 
-        await safe_delete(status_msg)
-        state_label = "Stopped" if stop_requested else "Completed"
-        saved_checkpoint = load_last_id()
-        await safe_reply(
-            update,
-            f"✅ **{state_label}!**\n"
-            f"• **Processed:** `{processed_videos} / {total_videos}` videos\n"
-            f"• **Last Checkpoint ID:** `{saved_checkpoint}`"
+        await sync_db_to_saved_messages()
+
+        final_id = channels_db[key]["last_id"]
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🎉 **Chat `{ref}` has been done!**\n"
+                f"• **Copied:** `{processed} / {new_videos}` videos\n"
+                f"• **Updated Saved Messages Record:** Last Post ID `{final_id}`"
+            ),
+            parse_mode="Markdown"
         )
+        return True
 
     except Exception as err:
-        logger.error(f"Task error: {err}")
+        logger.error(f"Error processing {ref}: {err}")
+        await sync_db_to_saved_messages()
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"❌ **Error on `{ref}`:** `{err}`",
+            parse_mode="Markdown"
+        )
+        return False
+    finally:
+        active_channel_key = None
+
+
+async def run_channels_queue(chat_id: int, bot, keys_to_run: list[str]):
+    global is_running, stop_requested
+    status_msg = await bot.send_message(
+        chat_id=chat_id,
+        text="⏳ Initializing forwarding task...",
+        parse_mode="Markdown"
+    )
+
+    try:
+        for idx, key in enumerate(keys_to_run):
+            if stop_requested:
+                break
+            if key not in channels_db:
+                continue
+
+            if len(keys_to_run) > 1:
+                await safe_edit(
+                    status_msg,
+                    f"📋 **Queue ({idx + 1}/{len(keys_to_run)}):** Preparing `{channels_db[key]['ref']}`..."
+                )
+
+            await process_single_channel(chat_id, bot, key, status_msg)
+
         await safe_delete(status_msg)
-        await safe_reply(update, f"❌ **Error:** `{err}`")
+
+        if stop_requested:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="🛑 **Task stopped.** Saved Messages record has been updated.",
+                parse_mode="Markdown",
+                reply_markup=build_main_inline_keyboard()
+            )
+        else:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=render_dashboard_text(),
+                parse_mode="Markdown",
+                reply_markup=build_main_inline_keyboard()
+            )
     finally:
         is_running = False
         stop_requested = False
 
 
-async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global is_running, stop_requested
-    user_id = update.effective_user.id
+async def run_check_all_task(chat_id: int, bot):
+    status_msg = await bot.send_message(
+        chat_id=chat_id,
+        text="🔍 **Checking all saved channels for new posts...**",
+        parse_mode="Markdown"
+    )
 
+    report_lines = ["📊 **Channel Scan Report (% New Posts)**\n"]
+    keys_snapshot = list(channels_db.keys())
+
+    for key in keys_snapshot:
+        info = channels_db.get(key)
+        if not info:
+            continue
+        try:
+            new_v, total_v, new_pct = await scan_channel_new_posts(key)
+            report_lines.append(
+                f"• `{info['ref']}`: **{new_pct:.1f}% new** (`{new_v}` new / `{total_v}` total) — Saved ID: `{info['last_id']}`"
+            )
+        except Exception as e:
+            report_lines.append(f"• `{info['ref']}`: ⚠️ Error checking (`{e}`)")
+
+    await safe_edit(
+        status_msg,
+        "\n".join(report_lines),
+        reply_markup=build_main_inline_keyboard()
+    )
+
+
+async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
     if user_id not in ALLOWED_USER_IDS:
         await safe_reply(update, f"Unauthorized user.\nYour Telegram ID is: `{user_id}`")
         return
 
-    await safe_delete(update.message)
+    await load_db_from_saved_messages()
+    await safe_reply(
+        update,
+        render_dashboard_text(),
+        reply_markup=build_main_inline_keyboard()
+    )
 
-    if is_running:
-        await safe_reply(update, "⏳ Task is already running. Press **🛑 Stop** to pause.")
+
+async def handle_channel_link_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in ALLOWED_USER_IDS:
         return
 
-    is_running = True
-    stop_requested = False
-    asyncio.create_task(forward_videos_task(update))
-
-
-async def handle_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global stop_requested
-    if update.effective_user.id not in ALLOWED_USER_IDS:
+    parsed = normalize_channel_ref(update.message.text)
+    if not parsed:
+        await safe_reply(
+            update,
+            "⚠️ Please send a valid channel link (e.g., `https://t.me/channelname`) or `@username`.",
+            reply_markup=build_main_inline_keyboard()
+        )
         return
 
-    await safe_delete(update.message)
-    if is_running:
-        stop_requested = True
-        await safe_reply(update, "🛑 Stopping safely after the current video finishes...")
-    else:
-        await safe_reply(update, "Idle — no active forwarding task.")
+    key, clean_ref = parsed
 
-
-async def handle_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id not in ALLOWED_USER_IDS:
+    if key in channels_db:
+        await safe_reply(
+            update,
+            f"ℹ️ `{clean_ref}` is already in your list (Last Post ID: `{channels_db[key]['last_id']}`).",
+            reply_markup=build_main_inline_keyboard()
+        )
         return
 
-    await safe_delete(update.message)
-    if is_running:
-        await safe_reply(update, "⚠️ Stop the active task first before resetting progress.")
+    try:
+        ent = await get_source_entity(key, clean_ref)
+        title = getattr(ent, "title", clean_ref)
+        username = getattr(ent, "username", None)
+        display_ref = f"@{username}" if username else clean_ref
+
+        channels_db[key] = {
+            "ref": display_ref,
+            "title": title,
+            "last_id": 0
+        }
+        await sync_db_to_saved_messages()
+
+        await safe_reply(
+            update,
+            f"✅ **Added `{display_ref}` ({title})**\n"
+            f"• Added to your inline buttons & Saved Messages record.\n"
+            f"• Click its button below to start copying from the beginning.",
+            reply_markup=build_main_inline_keyboard()
+        )
+    except Exception as e:
+        await safe_reply(
+            update,
+            f"❌ Could not access `{clean_ref}`. Make sure your user account has joined this channel.\n`{e}`",
+            reply_markup=build_main_inline_keyboard()
+        )
+
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global is_running, stop_requested
+    query = update.callback_query
+    user_id = query.from_user.id
+
+    if user_id not in ALLOWED_USER_IDS:
+        await query.answer("Unauthorized", show_alert=True)
         return
 
-    save_last_id(0)
-    await safe_reply(update, "🔄 Checkpoint reset to `0`. Next run will start from the oldest video.")
+    data = query.data
+    chat_id = query.message.chat_id
+
+    if data == "refresh":
+        await load_db_from_saved_messages()
+        await query.answer("Menu refreshed from Saved Messages")
+        await safe_edit(
+            query.message,
+            render_dashboard_text(),
+            reply_markup=build_main_inline_keyboard()
+        )
+        return
+
+    if data == "stop":
+        if is_running:
+            stop_requested = True
+            await query.answer("Stopping safely after current video...")
+        else:
+            await query.answer("No task is currently running.")
+        return
+
+    if data == "check_all":
+        if not channels_db:
+            await query.answer("No channels added yet.", show_alert=True)
+            return
+        await query.answer("Scanning all channels...")
+        asyncio.create_task(run_check_all_task(chat_id, context.bot))
+        return
+
+    if data == "start_all":
+        if is_running:
+            await query.answer("A forwarding task is already running!", show_alert=True)
+            return
+        if not channels_db:
+            await query.answer("No channels added yet.", show_alert=True)
+            return
+
+        is_running = True
+        stop_requested = False
+        await query.answer("Starting all channels 1-by-1...")
+        await safe_edit(
+            query.message,
+            render_dashboard_text(),
+            reply_markup=build_main_inline_keyboard()
+        )
+        keys = list(channels_db.keys())
+        asyncio.create_task(run_channels_queue(chat_id, context.bot, keys))
+        return
+
+    if data.startswith("run:"):
+        key = data.split(":", 1)[1]
+        if key not in channels_db:
+            await query.answer("Channel not found. Refreshing...", show_alert=True)
+            await safe_edit(
+                query.message,
+                render_dashboard_text(),
+                reply_markup=build_main_inline_keyboard()
+            )
+            return
+
+        if is_running:
+            await query.answer("A forwarding task is already running! Stop it first.", show_alert=True)
+            return
+
+        is_running = True
+        stop_requested = False
+        await query.answer(f"Starting {channels_db[key]['ref']}...")
+        await safe_edit(
+            query.message,
+            render_dashboard_text(),
+            reply_markup=build_main_inline_keyboard()
+        )
+        asyncio.create_task(run_channels_queue(chat_id, context.bot, [key]))
+        return
 
 
 async def post_init(application):
-    await user_client.start()
-    await resolve_all_entities()
-    print(f"User client ready! Resolved {SOURCE_CHANNEL} -> {TARGET_CHANNELS}")
+    # 1. Bind Render's HTTP port immediately so the deploy never times out
+    await start_health_server()
+
+    # 2. Connect Telethon non-interactively (never blocks on stdin input())
+    await user_client.connect()
+    if not await user_client.is_user_authorized():
+        raise RuntimeError(
+            "Telethon session is not authorized! Upload your pre-logged-in "
+            "'TelegramBotSession/oumeics_user_forwarder.session' file to the repo or use StringSession."
+        )
+
+    await resolve_target_entities()
+    await load_db_from_saved_messages()
+    print(f"User client ready! Loaded {len(channels_db)} channels from Saved Messages.")
 
 
 async def post_shutdown(application):
     if user_client.is_connected():
         await user_client.disconnect()
+    if web_runner:
+        await web_runner.cleanup()
 
 
 def main():
-    print("Initializing User + Bot Controller...")
+    print("Initializing Dynamic User + Bot Controller...")
     app = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
@@ -370,9 +716,8 @@ def main():
         .build()
     )
     app.add_handler(CommandHandler("start", handle_start))
-    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{START_BTN_TEXT}$"), handle_start))
-    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{STOP_BTN_TEXT}$"), handle_stop))
-    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{RESET_BTN_TEXT}$"), handle_reset))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_channel_link_input))
     app.run_polling()
 
 
