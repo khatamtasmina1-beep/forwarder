@@ -28,9 +28,11 @@ logging.getLogger("telethon").setLevel(logging.WARNING)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # ================= CONFIGURATION =================
+# ================= CONFIGURATION =================
+
 API_ID = 25399723
-API_HASH = "YOUR_NEW_API_HASH"
-BOT_TOKEN = "YOUR_NEW_BOT_TOKEN"
+API_HASH = "49bf6c6103c8eb427911362c6d5d5bf3"
+BOT_TOKEN = "8144313852:AAEKwlZqY_OV7lvIGMR_iZUPS44GxGrKvh8"
 
 TARGET_CHANNELS = [
     "@twitterpanu1",
