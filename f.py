@@ -36,7 +36,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 # ================= CONFIGURATION =================
 # ================= CONFIGURATION =================
 
-API_ID = "25399723"
+API_ID = 25399723
 
 API_HASH = "49bf6c6103c8eb427911362c6d5d5bf3"
 
