@@ -1,2 +1,4 @@
-telethon>=1.36.0
-python-telegram-bot>=21.0
+telethon
+python-telegram-bot
+aiohttp
+cryptg
